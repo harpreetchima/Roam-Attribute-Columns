@@ -52,6 +52,7 @@ Roam can reload developer extensions with `control-d control-r`.
 
 - Enabled globally by default.
 - A blank attribute tail or one containing only Roam class tags (`#.wide` or `#[[.wide]]`) keeps child blocks in the value column, including while editing. An inline value such as `Owner:: [[Jane Doe]]` keeps its native outline. Its child attributes can form their own rows.
+- Labels containing links or other markup also form rows, such as `[[Netspeak]]::`, `[[Netspeak]] notes::`, and `((block ref))::`. Roam treats these as ordinary text rather than attributes, so they keep Roam's link styling and literal `::`, and they do not appear in attribute queries. A `::` inside a link, block reference, code, math, or URL does not end the label. `#tag::` remains a tag because Roam includes the colons in the tag name.
 - `roam/meta::` and pages marked as pass-through attributes in Roam’s Attribute Settings (`:attr/proxy true`) stay collapsible headers, even with an annotation after `::`. Their child attributes use the enclosing column depth.
 - Attribute rows work at any outline depth, including beneath ordinary child blocks. A label such as `Version History::` stays in its column while you edit it.
 - Label widths follow the available row width and the deepest visible attribute level in each outline. Each label receives one share and the final value receives 2.5 shares, subject to readability limits. A flat outline starts around 29% label and 71% value. Two label levels start around 22% each, with the rest available for values and gutters.
@@ -90,7 +91,7 @@ Roam Attribute Columns adds these classes alongside Roam's original classes.
 
 Each row has a `data-rc-depth` attribute. Outermost attribute rows have depth `0`, and each enclosing attribute row adds one level.
 
-When Roam provides a derived relationship (a *harc*) through `:harc/_a-source`, the extension reads its value sources to determine whether the value comes from the attribute block itself. Graphs without harcs use the rendered label or active editor. Layout reads leave Roam’s derived relationships and page settings intact. [Roam’s Attributes Data Model](https://roamdocs.fyi/developer-documentation/attributes-data-model-new.md)
+When Roam provides a derived relationship (a *harc*) through `:harc/_a-source`, the extension reads its value sources to determine whether the value comes from the attribute block itself. Graphs without harcs use the rendered label or active editor. For a label that Roam renders as text, the extension reads the block's saved string. Layout reads leave Roam’s derived relationships and page settings intact. [Roam’s Attributes Data Model](https://roamdocs.fyi/developer-documentation/attributes-data-model-new.md)
 
 Harc-backed rows expose `data-rc-attr-model="harc"` and `data-rc-harc-uid`. A row describing another relationship also has `data-rc-attr-role="relationship"`. Pass-through headers have `data-rc-passthrough="true"`.
 

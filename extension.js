@@ -6,6 +6,27 @@ const ATTRIBUTE_PULL_PATTERN = `[:block/string
                     {:harc/a [:block/uid :node/title :attr/proxy]}
                     {:harc/v [:block/uid]} {:harc/v-source [:block/uid]}]}]`;
 const CLASS_TAG_SYNTAX = /#\[\[\.[^\]]+\]\]|#\.[^\s#[\]]+/gu;
+// Roam's own tag, alias, and URL syntax. A tag absorbs colons, so `#tag::` is a tag.
+const TAG_SYNTAX = /#[\p{L}\p{N}_:\-\\/@*.'\u2019\u02BC]+/uy;
+const ALIAS_SYNTAX =
+  /!?\[[^\]]+\]\((?:\[\[.+?\]\]|\(\([^)]+\)\)|<[^>]+>|(?:[^\s()]|\((?:[^()]|\([^()]*\))*\))+)\)/y;
+const URL_SYNTAX = new RegExp(
+  [
+    String.raw`https?:\/\/(?:www\.|(?!www))[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}`,
+    String.raw`www\.[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}`,
+    String.raw`https?:\/\/(?:www\.|(?!www))[a-zA-Z0-9]+\.[^\s]{2,}`,
+    String.raw`www\.[a-zA-Z0-9]+\.[^\s]{2,}`,
+    String.raw`(?:roam|roam-dev):\/\/[^\s]*`,
+    String.raw`http:\/\/localhost[^\s]*`,
+  ].join("|"),
+  "y"
+);
+const NESTED_SYNTAX = [["[[", "]]"], ["((", "))"], ["{{", "}}"]];
+// Rendered markup whose own text can contain `::` without ending a label.
+const OPAQUE_TEXT_SELECTOR = [
+  "a, code, pre, .katex, .rm-block-ref, .rm-alias, .rm-embed-container",
+  "[data-link-title], [data-link-uid], [data-tag], .rm-block-text, .roam-block-container",
+].join(", ");
 const FALLBACK_SUMMARY = "Folded blocks";
 const FOLDED_SUMMARY_BLOCK_ATTRIBUTE = "data-rc-folded-summary-block";
 const TRAILING_BODY_BLOCK_ATTRIBUTE = "data-rc-trailing-body-block";
@@ -491,23 +512,117 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     return expectClosingBrackets ? /^\]\]\s*$/.test(range.toString()) : !range.toString().trim();
   }
 
-  function readAttributeLabel(main) {
-    const editor = findBlockEditor(main);
-    if (editor) {
-      const match = /^([^\r\n]+?)::([\s\S]*)$/.exec(editor.value);
-      const name = match?.[1].trim();
-      if (!name) return null;
-      return {
-        title: name.replace(/^\[\[([\s\S]+)\]\]$/, "$1"),
-        editor,
-        hasBlankTail: () => !match[2].replace(CLASS_TAG_SYNTAX, "").trim(),
-      };
+  function stickyMatchEnd(pattern, text, index) {
+    pattern.lastIndex = index;
+    return pattern.test(text) ? pattern.lastIndex : -1;
+  }
+
+  function balancedEnd(text, index, open, close) {
+    let depth = 0;
+    while (index < text.length) {
+      if (text.startsWith(open, index)) {
+        depth += 1;
+        index += open.length;
+      } else if (text.startsWith(close, index)) {
+        index += close.length;
+        depth -= 1;
+        if (depth === 0) return index;
+      } else {
+        index += 1;
+      }
     }
+    return -1;
+  }
+
+  function markupEnd(text, index) {
+    if (text[index] === "`") {
+      let fence = "`";
+      while (text[index + fence.length] === "`") fence += "`";
+      const close = text.indexOf(fence, index + fence.length);
+      return close < 0 ? index + fence.length : close + fence.length;
+    }
+    if (text.startsWith("$$", index)) {
+      const close = text.indexOf("$$", index + 2);
+      return close < 0 ? index + 2 : close + 2;
+    }
+    const start = text.startsWith("#[[", index) ? index + 1 : index;
+    for (const [open, close] of NESTED_SYNTAX) {
+      if (!text.startsWith(open, start)) continue;
+      const end = balancedEnd(text, start, open, close);
+      return end < 0 ? start + open.length : end;
+    }
+    for (const pattern of [TAG_SYNTAX, ALIAS_SYNTAX, URL_SYNTAX]) {
+      const end = stickyMatchEnd(pattern, text, index);
+      if (end > index) return end;
+    }
+    return index + 1;
+  }
+
+  // Split at the first `::` outside links, block references, code, math, and URLs.
+  // Like Roam, the label must be on the block's first line.
+  function parseAttributeText(text) {
+    const source = typeof text === "string" ? text : "";
+    for (let index = 0; index < source.length; index = markupEnd(source, index)) {
+      if (source.startsWith("::", index)) {
+        const label = source.slice(0, index);
+        if (!label.trim() || /[\r\n]/.test(label)) return null;
+        return { label: label.trim(), tail: source.slice(index + 2) };
+      }
+      if (source[index] === "\n" || source[index] === "\r") return null;
+    }
+    return null;
+  }
+
+  function attributeLabelTitle(label) {
+    const start = label.startsWith("#[[") ? 1 : 0;
+    if (label.startsWith("[[", start) && balancedEnd(label, start, "[[", "]]") === label.length) {
+      return label.slice(start + 2, -2).trim();
+    }
+    return stickyMatchEnd(TAG_SYNTAX, label, 0) === label.length ? label.slice(1) : label;
+  }
+
+  function textAttributeLabel(text, editor) {
+    const parsed = parseAttributeText(text);
+    if (!parsed) return null;
+    return {
+      title: attributeLabelTitle(parsed.label),
+      editor,
+      hasBlankTail: () => !parsed.tail.replace(CLASS_TAG_SYNTAX, "").trim(),
+    };
+  }
+
+  function ownAttributeRef(blockText) {
+    // A block reference can render another block's attribute inside this label.
+    return Array.from(blockText.querySelectorAll(".rm-attr-ref")).find((ref) =>
+      ref.closest(".rm-block-text") === blockText && !blockText.contains(ref.closest(".rm-block-ref"))
+    );
+  }
+
+  function hasRenderedDelimiter(blockText) {
+    if (!blockText.textContent.includes("::")) return false;
+    const walker = document.createTreeWalker(blockText, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (!walker.currentNode.data.includes("::")) continue;
+      let element = walker.currentNode.parentElement;
+      while (element && element !== blockText && !element.matches(OPAQUE_TEXT_SELECTOR)) {
+        element = element.parentElement;
+      }
+      if (element === blockText) return true;
+    }
+    return false;
+  }
+
+  function readAttributeLabel(main, readSavedText) {
+    const editor = findBlockEditor(main);
+    if (editor) return textAttributeLabel(editor.value, editor);
 
     const blockText = directChildMatching(main, ".rm-block-text");
-    const ref = blockText?.querySelector(".rm-attr-ref");
-    if (!ref || ref.closest(".rm-block-text") !== blockText || blockText.contains(ref.closest(".rm-block-ref"))) {
-      return null;
+    if (!blockText) return null;
+    const ref = ownAttributeRef(blockText);
+    if (!ref) {
+      // Roam renders a label containing links or other markup, such as
+      // `[[Page]]::`, as text. Its saved string still has the delimiter.
+      return hasRenderedDelimiter(blockText) ? textAttributeLabel(readSavedText()) : null;
     }
     const range = document.createRange();
     range.selectNodeContents(blockText);
@@ -525,7 +640,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   }
 
   function cachedAttributePull(cache, pattern, key, value) {
-    const lookup = `${key} ${value}`;
+    const lookup = `${pattern} ${key} ${value}`;
     if (!cache.has(lookup)) {
       let result = null;
       try {
@@ -554,12 +669,17 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   function getAttributeRowDescriptor(block, cache) {
     if (block.closest(INJECTED_SELECTOR)) return { eligible: false };
     const { label: main, values: children } = getRowParts(block);
-    const label = readAttributeLabel(main);
+    const uid = getBlockUid(block);
+    const pullBlock = (pattern) => uid ? cachedAttributePull(cache.blocks, pattern, ":block/uid", uid) : null;
+    const label = readAttributeLabel(main, () => {
+      const text = getKeywordValue(pullBlock(ATTRIBUTE_PULL_PATTERN), ":block/string");
+      // A graph that rejects the harc pattern can still return the text.
+      return typeof text === "string" ? text : getKeywordValue(pullBlock("[:block/string]"), ":block/string");
+    });
     if (!label) return { eligible: false };
     if (isPassThroughTitle(label.title)) return { eligible: false, passthrough: true };
 
-    const uid = getBlockUid(block);
-    const source = uid && cachedAttributePull(cache.blocks, ATTRIBUTE_PULL_PATTERN, ":block/uid", uid);
+    const source = pullBlock(ATTRIBUTE_PULL_PATTERN);
     const savedText = getKeywordValue(source, ":block/string");
     // The editor can be ahead of Roam's derived assertion until the edit is saved.
     const draft = label.editor && typeof savedText === "string" && label.editor.value !== savedText;

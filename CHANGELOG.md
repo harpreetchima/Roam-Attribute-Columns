@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-09
+
+- Display blocks whose labels contain links or other markup, such as `[[Netspeak]]::` and `[[Netspeak]] notes::`, as attribute rows while viewing and editing. Roam renders these labels as text rather than attributes. The extension reads the saved block text and ignores `::` inside links, block references, code, math, URLs, and tags.
+- Fix edit-mode labels such as `[[foo::bar]]::` and `[[A]] [[B]]::`, which split at the inner `::` or lost their outer brackets. `#tag::` and URLs ending in `::` no longer form rows while editing, since Roam renders them as a tag or link.
+
 ## 2026-11-24
 
 - Display horizontal attribute columns in Roam’s right sidebar as well as the main window, including when the same page or block is open in both panes at once.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Limit expand and collapse updates to the changed branch. Other rows still realign when the deepest visible attribute level changes. Caret hover and tab activity no longer cause a full outline scan.
+- Apply columns and folded counts before the next paint for small toggles. Keep larger changes on the existing timer.
+- Reuse one text range per refresh to reduce the work involved in removing large groups of blocks.
+
 ## 2026-12-09
 
 - Display blocks whose labels contain links or other markup, such as `[[Netspeak]]::` and `[[Netspeak]] notes::`, as attribute rows while viewing and editing. Roam renders these labels as text rather than attributes. The extension reads the saved block text and ignores `::` inside links, block references, code, math, URLs, and tags.

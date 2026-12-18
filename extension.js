@@ -44,6 +44,7 @@ const OUTLINE_SELECTOR = `.rm-block-children.rm-level-0, .rm-zoom-block-wrapper,
 const MIN_PANE_WIDTH = 340;
 const MIN_ROW_WIDTH = 260;
 const UNSTACK_MARGIN = 6;
+const MAX_TOGGLE_FRAME_BLOCKS = 128;
 
 const SETTINGS_KEYS = {
   enabled: "enabled",
@@ -76,6 +77,9 @@ const HARC_SELECTOR = HARC_ATTRIBUTES.map((key) => `[${key}]`).join(", ");
 function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   let mutationObserver = null;
   let refreshTimeout = null;
+  let toggleFrame = null;
+  const toggleRoots = new Set();
+  let removedBlocks = 0;
   let paneObserver = null;
   let layoutFrame = null;
   const observedPaneWidths = new Map();
@@ -1244,8 +1248,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
       width: null,
     };
 
-    window.clearTimeout(refreshTimeout);
-    refreshTimeout = null;
+    cancelRefresh();
     document.body.classList.add(CLASSES.resizing);
     handle.setAttribute("data-rc-dragging", "");
     const options = { capture: true, signal: listeners.signal };
@@ -1444,7 +1447,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   }
 
   function refreshRows() {
-    refreshTimeout = null;
+    cancelRefresh();
     if (unloaded || drag) return;
     const full = refreshAll;
     refreshAll = false;
@@ -1544,6 +1547,57 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     if (!root) refreshAll = true;
     else if (!refreshAll) dirtyRoots.add(root);
     if (refreshTimeout === null) refreshTimeout = window.setTimeout(refreshRows, 80);
+  }
+
+  function cancelRefresh() {
+    if (refreshTimeout !== null) window.clearTimeout(refreshTimeout);
+    if (toggleFrame !== null) window.cancelAnimationFrame(toggleFrame);
+    refreshTimeout = toggleFrame = null;
+    toggleRoots.clear();
+    removedBlocks = 0;
+  }
+
+  // Stop at the budget instead of enumerating a whole "expand all" subtree.
+  function countBranch(block, budget) {
+    if (budget <= 0) return 1;
+    const descendants = block.getElementsByClassName("roam-block-container");
+    if (descendants.item(budget)) return budget + 1;
+    return descendants.length + Number(block.classList.contains("roam-block-container"));
+  }
+
+  function refreshToggleFrame() {
+    toggleFrame = null;
+    // The timer remains the fallback for bulk changes, mixed edits and hidden tabs.
+    if (refreshAll || dirtyRoots.size !== toggleRoots.size) return;
+    let count = removedBlocks;
+    for (const root of dirtyRoots) {
+      count += countBranch(root, MAX_TOGGLE_FRAME_BLOCKS - count);
+      if (count > MAX_TOGGLE_FRAME_BLOCKS) return;
+    }
+    refreshRows();
+  }
+
+  function scheduleToggleFrame(record, block) {
+    if (!window.requestAnimationFrame || removedBlocks >= MAX_TOGGLE_FRAME_BLOCKS) return;
+    if (record.attributeName === "class" && record.target === block) {
+      const wasClosed = record.oldValue?.split(/\s+/).includes("rm-block--closed");
+      if (wasClosed === block.classList.contains("rm-block--closed")) return;
+    } else if (record.type === "childList") {
+      // Only changes to the native child outline qualify. In particular, swapping
+      // the label for a textarea must not move editing work into the next frame.
+      const selector = record.target === block ? ".rm-block-children" : ".roam-block-container";
+      if (record.target !== block && !record.target.matches(".rm-block-children")) return;
+      const relevant = node => node.matches?.(selector) && !node.matches(INJECTED_SELECTOR);
+      if (![...record.addedNodes, ...record.removedNodes].some(relevant)) return;
+      for (const node of record.removedNodes) {
+        if (relevant(node)) removedBlocks += countBranch(node, MAX_TOGGLE_FRAME_BLOCKS - removedBlocks);
+        if (removedBlocks >= MAX_TOGGLE_FRAME_BLOCKS) return;
+      }
+    } else {
+      return;
+    }
+    toggleRoots.add(block);
+    if (toggleFrame === null) toggleFrame = window.requestAnimationFrame(refreshToggleFrame);
   }
 
   function clearRowMarks() {
@@ -1713,6 +1767,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
         }
         scheduleRefresh(block);
         if (refreshAll) break;
+        scheduleToggleFrame(record, block);
       }
     });
     observeDocument();
@@ -1826,10 +1881,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     window.clearTimeout(focusTimer);
     finishFocusWait?.();
 
-    if (refreshTimeout !== null) {
-      window.clearTimeout(refreshTimeout);
-      refreshTimeout = null;
-    }
+    cancelRefresh();
 
     if (mutationObserver) {
       mutationObserver.disconnect();

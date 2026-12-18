@@ -87,6 +87,11 @@ function fixture(count) {
     },
   };
   const children = new WeakMap();
+  // Let the mutation observer queue its frame callback before the test's probe.
+  window.nextFrame = async () => {
+    await Promise.resolve();
+    await new Promise(requestAnimationFrame);
+  };
   window.toggle = target => {
     const caret = target.querySelector(".block-expand");
     caret.onclick = () => {
@@ -154,10 +159,15 @@ async function checkUpdates(page) {
   assert.equal(await depth(), "1");
   assert.match(await width(), /22\.222%/);
 
-  await change(() => {
+  const editing = await page.evaluate(async () => {
+    reset();
     const outer = row("outer");
     outer.querySelector(".rm-block-text").outerHTML = '<textarea class="rm-block-input">Field:: inline</textarea>';
+    await nextFrame();
+    return stats.attributes;
   });
+  assert.equal(editing, 0, "opening the editor should stay on the timer");
+  await settle(page);
   assert.equal(await depth(), "0");
   await change(() => {
     const input = row("outer").querySelector("textarea");
@@ -196,6 +206,23 @@ async function checkUpdates(page) {
     row("link").querySelector(".rm-block-text").textContent = "Plain";
   });
   assert.equal(await page.locator("[data-rc-trailing-body-block]").count(), 0);
+  // The parent and its 64 label/value pairs exceed the 128-block frame limit.
+  await change(() => {
+    outline.innerHTML = block("bulk", "Group", Array.from({ length: 64 }, (_, i) =>
+      attr("b" + i, block("value" + i, "Text"))).join(""));
+  });
+  for (const expected of [0, 64]) {
+    const passes = await page.evaluate(async () => {
+      reset();
+      toggle(row("bulk"));
+      await nextFrame();
+      return stats.ranges;
+    });
+    assert.equal(passes, 0, "bulk changes should stay on the timer");
+    await settle(page);
+    assert.equal(await page.evaluate(() => stats.ranges), 1);
+    assert.equal(await page.locator(".rc-attribute-row").count(), expected);
+  }
   await change(() => {
     const label = '<span class="rm-attr-ref">Example::</span>';
     const leaf = block("leaf", "Value");
@@ -207,7 +234,35 @@ async function checkUpdates(page) {
     row => row.dataset.blockUid)), ["dot", "last"]);
   await change(() => toggle(row("last")));
   assert.equal(await page.evaluate(() => watches.size), 1);
-  await page.evaluate(() => toggle(row("dot"))); // Unload with a refresh still pending.
+}
+
+async function checkToggleFrame(page) {
+  const closed = await page.evaluate(async () => {
+    toggle(row("a0-10"));
+    await nextFrame();
+    return row("a0-10").dataset.rcSummary;
+  });
+  assert.equal(closed, "1 folded block");
+  await settle(page);
+  const reopened = await page.evaluate(async () => {
+    toggle(row("a0-10"));
+    await nextFrame();
+    return row("a0-10").hasAttribute("data-rc-summary");
+  });
+  assert.equal(reopened, false);
+  await settle(page);
+
+  await page.evaluate(() => toggle(row("g0")));
+  await settle(page);
+  const rows = await page.evaluate(async () => {
+    reset();
+    toggle(row("g0"));
+    await nextFrame();
+    return row("g0").querySelectorAll(".rc-attribute-row").length;
+  });
+  assert.equal(rows, 18, "expanded rows missed the first frame");
+  await settle(page);
+  assert.equal(await page.evaluate(() => stats.attributes), 18, "timer repeated the frame update");
 }
 
 async function run(browser, columns, tabs) {
@@ -280,14 +335,22 @@ async function run(browser, columns, tabs) {
   await probe("topbar", () => document.querySelector(".rm-topbar").classList.toggle("active"), 0);
   if (tabs) await probe("split", () => toggle(document.querySelector(".rt-pane .roam-block-container")), 0);
   if (columns) {
+    if (!reportOnly) await checkToggleFrame(page);
     if (!tabs && !reportOnly) await checkUpdates(page);
-    const unloadMs = await page.evaluate(() => {
+    const unloadMs = await page.evaluate(async () => {
+      reset();
+      const pending = row("dot");
+      if (pending) {
+        toggle(pending);
+        await Promise.resolve(); // Let the observer queue both callbacks before unloading.
+      }
       const start = performance.now();
       columns.onunload();
       return performance.now() - start;
     });
     console.log("Columns unload (ms)", unloadMs);
     await settle(page);
+    assert.equal(await page.evaluate(() => stats.attributes), 0);
     assert.equal(await page.locator(".rc-attribute-row, [data-rc-resizer], [data-rc-trailing-body-block]").count(), 0);
     assert.equal(await page.evaluate(() => watches.size), 0);
   }

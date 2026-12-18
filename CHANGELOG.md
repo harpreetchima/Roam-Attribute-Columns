@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Limit expand and collapse updates to the changed branch. Other rows still realign when the deepest visible attribute level changes. Caret hover and tab activity no longer cause a full outline scan.
+- Apply columns and folded counts before the next paint for small toggles. Keep larger changes on the existing timer.
 - Reuse one text range per refresh to reduce the work involved in removing large groups of blocks.
 
 ## 2026-12-09

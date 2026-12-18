@@ -18,6 +18,8 @@ These are browser fixture counts with a stubbed graph. Native rendering, real gr
 
 Use the existing mutation records to identify changed blocks. Reconcile a changed branch once, inheriting its place in the surrounding outline. Keep enough per-row layout information to update shared widths when the deepest visible level changes. Ignore our own decoration writes and activity in unrelated UI. Keep a full rebuild for initial load, settings and outline replacement. Reuse one live text range for label checks during each refresh so removing a branch does not require updating thousands of ranges.
 
+For a small toggle, apply the column classes before the next paint. This avoids showing newly expanded rows in a vertical outline for a fraction of a second. Keep the timer for editor changes and larger updates so a bulk expansion can paint before the extension starts inspecting every new row.
+
 ## Alternatives considered
 
 A longer timer delays the visible update and still does the same work. Suppressing the second pass alone halves the reads but still charges every toggle for the entire document. A persistent cache of graph pulls would require invalidating saved text, proxy flags and derived relationships. Keeping those reads local to a refresh avoids that additional source of stale data.
@@ -28,7 +30,7 @@ This change targets repeated interactions in existing main and right sidebar out
 
 ## How implementation will proceed
 
-First reproduce the redundant work with counters. Then isolate the observer and update changed branches. Finally check behavior under editing, folding, resizing and pane replacement before submitting for review.
+First reproduce the redundant work with counters. Then isolate the observer and update changed branches. Check behavior under editing, folding, resizing and pane replacement. Finally verify that small toggles receive their classes before paint and bulk changes stay on the timer.
 
 ## Risks and unresolved questions
 
@@ -52,11 +54,14 @@ Branch `chima/fix-block-expand-collapse-lag` in Roam-Attribute-Columns, inspecte
 
 `scheduleRefresh` queues a set of changed roots. A full refresh supersedes pending local work. Descendants inherit context from the nearest retained row. A sweep over tracked rows discards disconnected nodes and recomputes outline maxima, pane membership and folded copies. This still takes time proportional to the number of tracked rows, but it avoids rereading each label or measuring every row. The observer pauses only around synchronous decoration writes and resumes in a `finally` block. Pane width changes still request a full layout.
 
+The 80 ms timer remains the fallback. A change to a native folded class or child outline also requests a frame. That callback checks that every dirty root is a toggle and that its batch fits the limit, counting detached blocks as well as the surviving branches. The estimate can count overlapping branches twice, which conservatively defers the work. Whichever callback runs the update cancels the other. The next layout pass still checks responsive stacking.
+
 ### Implementation sequence
 
 1. **P1 — Demonstrate the fault.** Load the unmodified module and stylesheet in Chromium with a synthetic outline. Count graph calls and row measurements after settling. Exercise the same toggles with and without the [Tabs bundle](https://github.com/harpreetchima/roam-tabs-and-panels/tree/e5a9322). Use synthetic data only.
 2. **P2 — Bound the update.** After P1, change the observer, refresh and layout paths in `extension.js`. Coalesce overlapping changes, retain unaffected rows and reconcile ownership on removal. Avoid a second pass from class changes. Check that untouched labels receive no pulls and that resizing and real outline changes still work.
 3. **P3 — Check correctness and scale.** Add a repeatable browser regression fixture. Verify counts against the base and branch, exercise both panes, test at approximately 20,000 blocks and inspect the final diff. Record results here before opening the PR.
+4. **P4 — Avoid a second visible layout on small toggles.** After P3, test the first frame as well as the settled state. Allow a frame callback to run the queued work early for toggle batches of up to 128 blocks, including removed descendants. Preserve the timer for full rebuilds, editor input, larger batches and browsers without frame callbacks. Either callback must consume the batch once. Cancel both when dragging or unloading.
 
 ### Verification strategy
 
@@ -101,14 +106,24 @@ The [Pages workflow](../.github/workflows/deploy.yml) publishes from the default
 | Toggle two attributes twice in one batch | 9,000 | 2 |
 | Change a topbar class or toggle in the secondary pane | 9,000 | 0 |
 
-The one-row toggle also went from 18,000 row measurements to one. A page-proxy lookup and the folded-summary lookup are separate from the attribute-source counts. The standalone Columns test reproduced the same toggle counts. Tabs alone made no graph reads on those toggles. With both extensions loaded, Chromium reported 414.2, 403.6, 405.6, 418.4, 418.8 and 448.4 ms of script time for three collapse/expand cycles on the base. The patch measured 3.6, 2.6, 1.9, 1.6, 1.3 and 1.3 ms. The medians were 416.3 ms and 1.75 ms. The numbers are differences in Chromium’s `ScriptDuration` during each probe. They exclude time waiting for the existing 80 ms timer and do not measure click-to-paint latency.
+The one-row toggle also went from 18,000 row measurements to one. A page-proxy lookup and the folded-summary lookup are separate from the attribute-source counts. The standalone Columns test reproduced the same toggle counts. Tabs alone made no graph reads on those toggles. With both extensions loaded, Chromium reported 414.2, 403.6, 405.6, 418.4, 418.8 and 448.4 ms of script time for three collapse/expand cycles on the base. The first patch (`f926d0d`) measured 3.6, 2.6, 1.9, 1.6, 1.3 and 1.3 ms. The medians were 416.3 ms and 1.75 ms. The numbers are differences in Chromium’s `ScriptDuration` during each probe. They exclude time waiting for the existing 80 ms timer and do not measure click-to-paint latency.
 
-Closing the larger group still produced a 248 ms browser task with both extensions running. A separate Chromium trace of the same fixture showed substantial pre-paint and accessibility work even with neither extension loaded. To inspect this separately, capture `devtools.timeline`, `toplevel` and `blink` events around the group probes. Compare `Blink.PrePaint.UpdateTime` and `Blink.Accessibility.UpdateTime` across configurations. No accessibility features were disabled.
+At `f926d0d`, closing the larger group still produced a 248 ms browser task with both extensions running. A separate Chromium trace of the same fixture showed substantial pre-paint and accessibility work even with neither extension loaded. To inspect this separately, capture `devtools.timeline`, `toplevel` and `blink` events around the group probes. Compare `Blink.PrePaint.UpdateTime` and `Blink.Accessibility.UpdateTime` across configurations. No accessibility features were disabled.
 
-The fixture checks both directions of width changes, nested pass-through labels, inline edits, linked labels, class tags, media tails, shared folded watches, sidebar removal, trailing button semantics, no block creation and unloading with queued work. The next step is PR review. No live graph changes, release or deployment were performed.
+The fixture checks both directions of width changes, nested pass-through labels, inline edits, linked labels, class tags, media tails, shared folded watches, sidebar removal, trailing button semantics, no block creation and unloading with queued work.
+
+- 2026-12-18 · Opus independently checked [the first patch](https://github.com/harpreetchima/Roam-Attribute-Columns/commit/f926d0d9c8241ac5c895afe6577d8aef8c8d01dc) using a separate 4,808-block synthetic outline. It reproduced the improvement and found nine unformatted rows in the first frame after a small expansion. Moving every update into that frame delayed the first frame for a roughly 600-block expansion from 125 to 164 ms in the prototype. P4 uses a conservative 128-block cutoff between those cases. The limit is a heuristic and cannot guarantee frame time.
+- 2026-12-18 · P4 implemented and tested. The first-frame test failed at `f926d0d` because the folded count was missing. With the new scheduler the count appeared on collapse, cleared on expansion and all 18 rows of a 42-block group had column classes by the frame probe. A 129-block change in either direction and the editor swap stayed on the timer. Standalone and combined Chromium runs passed at 360 and 9,000 rows. Ad hoc checks also passed for missing frame callbacks, mixed edits, interrupted drags, outline replacement and a comparison with full reloads after 14 DOM changes.
+
+In the 21,000-block rerun with Tabs loaded, the P4 single-row script times were 3.4, 2.8, 2.1, 1.6, 1.3 and 1.2 ms (median 1.85 ms). Each toggle read and measured one row. The 42-block group still produced browser tasks of 254 and 259 ms on collapse and expansion respectively. The frame test checks the DOM before paint. It cannot establish when a user sees the pixels.
+
+In a separate rerun of the Opus fixture, small expansions went from nine unformatted rows to zero and from two layouts to one. The roughly 600-block expansion intentionally stayed on the timer and still had 225 unformatted rows in the first frame. Both versions produced the same settled widths, counts and handles after folding and reopening 200 branches. That fixture used synthetic 30 µs reads, a React 17 compatibility shim and approximate styles. The committed test uses React 18 and does not inject graph latency.
+
+The next step is review of [PR #6](https://github.com/harpreetchima/Roam-Attribute-Columns/pull/6). No live graph changes, release or deployment were performed.
 
 ### References
 
+- [Animation frame callbacks](https://developer.mozilla.org/en-US/docs/Web/API/Window/requestAnimationFrame) and [live class collections](https://developer.mozilla.org/en-US/docs/Web/API/Element/getElementsByClassName)
 - [DOM Standard on live ranges](https://dom.spec.whatwg.org/#live-range) and [browser long tasks](https://developer.mozilla.org/en-US/docs/Web/API/PerformanceLongTaskTiming)
 - [Tabs topbar observation](https://github.com/harpreetchima/roam-tabs-and-panels/blob/e5a9322/src/extension.tsx) and [split layout](https://github.com/harpreetchima/roam-tabs-and-panels/blob/e5a9322/src/split/Layout.tsx)
 - [MutationObserver observation options](https://developer.mozilla.org/en-US/docs/Web/API/MutationObserver/observe) and [ResizeObserver](https://developer.mozilla.org/en-US/docs/Web/API/ResizeObserver)

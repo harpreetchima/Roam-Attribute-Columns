@@ -35,8 +35,9 @@ const RESIZER_ATTRIBUTE = "data-rc-resizer";
 const INJECTED_SELECTOR =
   `[${FOLDED_SUMMARY_BLOCK_ATTRIBUTE}], [${TRAILING_BODY_BLOCK_ATTRIBUTE}], [${RESIZER_ATTRIBUTE}]`;
 const EDITOR_SELECTOR = "textarea:is(.rm-block-input, .rm-block__input)";
-const PANE_SELECTOR = ".roam-main, #right-sidebar";
 const MAIN_ARTICLE_SELECTOR = ".roam-main .roam-body-main .roam-article";
+const CONTENT_SELECTOR = `${MAIN_ARTICLE_SELECTOR}, #right-sidebar`;
+const ZOOM_CHILDREN_SELECTOR = ".rm-zoom-block-wrapper > .roam-block-container > .rm-block-children";
 const SIDEBAR_WINDOW_SELECTOR = "#right-sidebar .rm-sidebar-window";
 const LAYOUT_PANE_SELECTOR = ".roam-article, .rm-sidebar-window, #right-sidebar";
 const OUTLINE_SELECTOR = `.rm-block-children.rm-level-0, .rm-zoom-block-wrapper, .roam-log-page, ${LAYOUT_PANE_SELECTOR}`;
@@ -78,7 +79,13 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   let paneObserver = null;
   let layoutFrame = null;
   const observedPaneWidths = new Map();
-  const rowPanes = new Map();
+  const rowLayouts = new Map();
+  let outlineDepths = new Map();
+  const dirtyRoots = new Set();
+  let refreshAll = false;
+  const layoutRows = new Set();
+  let layoutAll = false;
+  let checkTrailing = false;
   let commandPaletteApi = null;
   let unloaded = false;
   let pendingBodyContainer = null;
@@ -101,7 +108,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   const savingSettings = new Map();
   const summaryWatches = new Map();
   const pendingSummaryWatches = new Set();
-  const activeClosedRowUids = new Set();
+  const closedRows = new Map();
 
   function warn(...args) {
     console.warn("[Roam Attribute Columns]", ...args);
@@ -262,7 +269,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   }
 
   function removeClosedRowWatch(uid) {
-    activeClosedRowUids.delete(uid);
+    closedRows.delete(uid);
 
     const watch = summaryWatches.get(uid);
     if (!watch) return;
@@ -272,7 +279,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   }
 
   function removeAllClosedRowWatches() {
-    activeClosedRowUids.clear();
+    closedRows.clear();
     summaryWatches.forEach((watch) => {
       removePullWatchEntity(watch.entity, watch.callback);
     });
@@ -294,7 +301,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
 
     const entity = pullWatchEntity(uid);
     const callback = (_before, after) => {
-      if (unloaded || !activeClosedRowUids.has(uid)) return;
+      if (unloaded || !closedRows.has(uid)) return;
 
       const summary = buildApiRowSummary(after);
       if (summary?.hasChildren) {
@@ -303,7 +310,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
         summaryCache.delete(uid);
       }
 
-      scheduleRefresh();
+      for (const row of closedRows.get(uid)) scheduleRefresh(row);
     };
 
     pendingSummaryWatches.add(uid);
@@ -312,7 +319,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
       const result = method.call(api, SUMMARY_PULL_PATTERN, entity, callback);
       if (result && typeof result.then === "function") await result;
 
-      if (unloaded || !activeClosedRowUids.has(uid)) {
+      if (unloaded || !closedRows.has(uid)) {
         removePullWatchEntity(entity, callback);
         return;
       }
@@ -486,8 +493,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     return editor && editor.closest?.(".rm-block-main") === main ? editor : null;
   }
 
-  function hasBlankRenderedTail(blockText, ref) {
-    const range = document.createRange();
+  function hasBlankRenderedTail(blockText, ref, range) {
     range.selectNodeContents(blockText);
     range.setStartAfter(ref);
 
@@ -612,7 +618,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     return false;
   }
 
-  function readAttributeLabel(main, readSavedText) {
+  function readAttributeLabel(main, range, readSavedText) {
     const editor = findBlockEditor(main);
     if (editor) return textAttributeLabel(editor.value, editor);
 
@@ -624,7 +630,6 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
       // `[[Page]]::`, as text. Its saved string still has the delimiter.
       return hasRenderedDelimiter(blockText) ? textAttributeLabel(readSavedText()) : null;
     }
-    const range = document.createRange();
     range.selectNodeContents(blockText);
     range.setEndBefore(ref);
     if (range.toString().trim()) return null;
@@ -636,7 +641,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     const title = page.linkTitle || ref.textContent.trim().replace(/:{1,2}$/, "").trim();
     if (!title && !page.linkUid) return null;
 
-    return { title, pageUid: page.linkUid, hasBlankTail: () => hasBlankRenderedTail(blockText, ref) };
+    return { title, pageUid: page.linkUid, hasBlankTail: () => hasBlankRenderedTail(blockText, ref, range) };
   }
 
   function cachedAttributePull(cache, pattern, key, value) {
@@ -671,7 +676,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     const { label: main, values: children } = getRowParts(block);
     const uid = getBlockUid(block);
     const pullBlock = (pattern) => uid ? cachedAttributePull(cache.blocks, pattern, ":block/uid", uid) : null;
-    const label = readAttributeLabel(main, () => {
+    const label = readAttributeLabel(main, cache.range, () => {
       const text = getKeywordValue(pullBlock(ATTRIBUTE_PULL_PATTERN), ":block/string");
       // A graph that rejects the harc pattern can still return the text.
       return typeof text === "string" ? text : getKeywordValue(pullBlock("[:block/string]"), ":block/string");
@@ -873,15 +878,14 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
 
   function topLevelOutlineContainers(root = document) {
     const outline = `:is(${MAIN_ARTICLE_SELECTOR}, ${SIDEBAR_WINDOW_SELECTOR} .rm-sidebar-outline)`;
-    const zoomChildren = ".rm-zoom-block-wrapper > .roam-block-container > .rm-block-children";
     const lists = root.querySelectorAll(
-      `${outline} .rm-block-children.rm-level-0, ${outline} ${zoomChildren}`
+      `${outline} .rm-block-children.rm-level-0, ${outline} ${ZOOM_CHILDREN_SELECTOR}`
     );
     return Array.from(lists).filter((container) => {
       if (container.closest(".rm-reference-main, .rm-embed-container")) return false;
       const owner = container.closest(".roam-block-container");
       if (!owner) return true;
-      return container.matches(zoomChildren) && !owner.parentElement.closest(".roam-block-container");
+      return container.matches(ZOOM_CHILDREN_SELECTOR) && !owner.parentElement.closest(".roam-block-container");
     });
   }
 
@@ -1291,7 +1295,9 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
   }
 
   function handleEditorInput(event) {
-    if (event.target.matches?.(EDITOR_SELECTOR)) scheduleRefresh();
+    if (event.target.matches?.(EDITOR_SELECTOR) && event.target.closest(CONTENT_SELECTOR)) {
+      scheduleRefresh(event.target.closest(".roam-block-container"));
+    }
   }
 
   function applyRowSummary(row, summary) {
@@ -1302,6 +1308,13 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
 
     row.setAttribute("data-rc-summary", summary.summary || FALLBACK_SUMMARY);
     row.setAttribute("data-rc-child-count", String(summary.childCount ?? ""));
+  }
+
+  function setRowWidth(row, depth, maxDepth) {
+    // Each remaining label gets one share, and the final value gets 2.5.
+    const percent = (100 / (1 + maxDepth - depth + 2.5)).toFixed(3);
+    const automatic = `min(${percent}%, ${depth === 0 ? "16rem" : "15rem"})`;
+    row.style.setProperty("--rc-row-label-width", `var(${widthProperty(depth)}, ${automatic})`);
   }
 
   function markRow(row, descriptor, depth, maxDepth) {
@@ -1326,10 +1339,7 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     parts.values?.classList.toggle(CLASSES.values, true);
     if (parts.values) removeFoldedSummaryBlock(row);
     if (row.dataset.rcDepth !== String(depth)) row.dataset.rcDepth = String(depth);
-    // Each remaining label gets one share, and the final value gets 2.5.
-    const percent = (100 / (1 + maxDepth - depth + 2.5)).toFixed(3);
-    const automatic = `min(${percent}%, ${depth === 0 ? "16rem" : "15rem"})`;
-    row.style.setProperty("--rc-row-label-width", `var(${widthProperty(depth)}, ${automatic})`);
+    setRowWidth(row, depth, maxDepth);
     ensureResizer(row);
 
     applyRowSummary(row, descriptor.summary);
@@ -1384,76 +1394,165 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     });
   }
 
+  function parentBlock(block) {
+    return block.parentElement?.closest(".roam-block-container");
+  }
+
+  function changedBlocks() {
+    const blocks = [];
+    for (const root of dirtyRoots) {
+      if (!root.isConnected || !root.closest(CONTENT_SELECTOR)) continue;
+      let parent = parentBlock(root);
+      while (parent && !dirtyRoots.has(parent)) parent = parentBlock(parent);
+      if (parent) continue; // Its changed ancestor already covers this branch.
+      blocks.push(root);
+      for (const block of root.querySelectorAll(".roam-block-container")) blocks.push(block);
+    }
+    return blocks;
+  }
+
+  function inheritedContext(block, ancestors) {
+    // Keep zoomed rm-level-0 lists in their enclosing outline. An ordinary
+    // ancestor passes the depth through, even across a partial refresh.
+    let top = block;
+    let nearest;
+    for (let owner = parentBlock(block); owner; owner = parentBlock(owner)) {
+      top = owner;
+      const layout = rowLayouts.get(owner);
+      if (!layout) continue;
+      ancestors.add(owner);
+      nearest ||= layout;
+    }
+    return nearest
+      ? { outline: nearest.outline, depth: nearest.depth + 1 }
+      : { outline: top.closest(OUTLINE_SELECTOR), depth: 0 };
+  }
+
+  function syncRowLayouts() {
+    outlineDepths = new Map();
+    closedRows.clear();
+    const panes = new Set();
+    for (const [row, { outline, depth, closedUid, pane }] of rowLayouts) {
+      outlineDepths.set(outline, Math.max(depth, outlineDepths.get(outline) || 0));
+      if (closedUid) {
+        if (!closedRows.has(closedUid)) closedRows.set(closedUid, []);
+        closedRows.get(closedUid).push(row);
+      }
+      panes.add(pane);
+    }
+    syncObservedPanes(panes);
+  }
+
   function refreshRows() {
     refreshTimeout = null;
     if (unloaded || drag) return;
-    readSettings();
-    applyDocumentSettings();
+    const full = refreshAll;
+    refreshAll = false;
+    if (full) {
+      readSettings();
+      applyDocumentSettings();
+    }
     if (!settings.enabled) {
       clearRowMarks();
       return;
     }
 
+    const blocks = full ? collectOutlineBlocks() : changedBlocks();
+    dirtyRoots.clear();
     const candidates = new Map();
-    const cache = { blocks: new Map(), pages: new Map(), openCounts: new Map() };
+    // Ranges are live. Thousands of them make subsequent node removals expensive.
+    // Label and tail checks are synchronous and reset both endpoints before use.
+    const cache = { range: document.createRange(), blocks: new Map(), pages: new Map(), openCounts: new Map() };
     const childDepths = new WeakMap();
-    const outlineDepths = new Map();
-    rowPanes.clear();
-    activeClosedRowUids.clear();
-    // querySelectorAll visits parents first. Ordinary blocks pass the depth through.
-    for (const block of collectOutlineBlocks()) {
-      const parent = block.parentElement?.closest(".roam-block-container");
-      const ancestor = childDepths.get(parent);
-      // A zoomed block's child list can itself be rm-level-0. Keep that tree together.
-      const outline = ancestor?.outline || block.closest(OUTLINE_SELECTOR);
-      const depth = ancestor?.depth || 0;
+    const ancestors = new Set();
+    // Both collection paths visit parents before their descendants.
+    for (const block of blocks) {
+      const { outline, depth } = childDepths.get(parentBlock(block)) || inheritedContext(block, ancestors);
+      if (!full && block.parentElement?.matches(`.rm-block-children.rm-level-0, ${ZOOM_CHILDREN_SELECTOR}`)) {
+        checkTrailing = true;
+      }
       const descriptor = getAttributeRowDescriptor(block, cache);
       childDepths.set(block, { outline, depth: depth + Number(descriptor.eligible) });
-      if (!descriptor.eligible && !descriptor.passthrough) continue;
-      candidates.set(block, { descriptor, depth, outline });
+      if (descriptor.eligible || descriptor.passthrough) {
+        candidates.set(block, { descriptor, depth, outline });
+      }
       if (descriptor.eligible) {
-        outlineDepths.set(outline, Math.max(depth, outlineDepths.get(outline) || 0));
-        rowPanes.set(block, block.closest(LAYOUT_PANE_SELECTOR));
-      }
-      if (descriptor.closed) activeClosedRowUids.add(getBlockUid(block));
-    }
-    // A rendered copy can hide descendants. Keep its count as a fallback,
-    // separate from the graph counts shared by folded copies of the same UID.
-    cache.openCounts.forEach((count, uid) => lastRenderedCounts.set(uid, count));
-    markedBlocks.forEach((row) => {
-      if (!candidates.has(row)) unmarkRow(row);
-    });
-    candidates.forEach(({ descriptor, depth, outline }, block) => {
-      if (descriptor.passthrough) {
-        if (block.classList.contains(CLASSES.row)) unmarkRow(block);
-        markedBlocks.add(block);
-        block.setAttribute(PASSTHROUGH_ATTRIBUTE, "true");
+        rowLayouts.set(block, {
+          outline, depth, pane: block.closest(LAYOUT_PANE_SELECTOR),
+          closedUid: descriptor.closed ? getBlockUid(block) : null,
+        });
       } else {
-        if (descriptor.summary?.pending) {
-          const count = lastRenderedCounts.get(getBlockUid(block));
-          if (count) descriptor.summary = buildSummaryFromCount(count);
-        }
-        markRow(block, descriptor, depth, outlineDepths.get(outline));
+        rowLayouts.delete(block);
       }
-    });
+    }
+    // Keep the fallback count current for enclosing rows without pulling them.
+    for (const row of ancestors) {
+      const uid = getBlockUid(row);
+      if (!uid || rowLayouts.get(row).closedUid) continue;
+      const count = countRenderedDescendants(getRowParts(row).values);
+      cache.openCounts.set(uid, Math.max(count, cache.openCounts.get(uid) || 0));
+    }
+    cache.openCounts.forEach((count, uid) => lastRenderedCounts.set(uid, count));
+
+    // Only synchronous decoration writes happen here. Do not observe our own
+    // row/label class changes as a second round of Roam edits.
+    mutationObserver?.disconnect();
+    try {
+      for (const row of markedBlocks) {
+        if (!row.isConnected || ((full || childDepths.has(row)) && !candidates.has(row))) {
+          rowLayouts.delete(row);
+          unmarkRow(row);
+        }
+      }
+      const previousDepths = outlineDepths;
+      syncRowLayouts();
+      for (const [block, { descriptor, depth, outline }] of candidates) {
+        if (descriptor.passthrough) {
+          if (block.classList.contains(CLASSES.row)) unmarkRow(block);
+          markedBlocks.add(block);
+          block.setAttribute(PASSTHROUGH_ATTRIBUTE, "true");
+        } else {
+          if (descriptor.summary?.pending) {
+            const count = lastRenderedCounts.get(getBlockUid(block));
+            if (count) descriptor.summary = buildSummaryFromCount(count);
+          }
+          markRow(block, descriptor, depth, outlineDepths.get(outline));
+          layoutRows.add(block);
+        }
+      }
+      // Siblings share widths, but their labels and graph data are unchanged.
+      if (full) clearStrayPartMarks();
+      else {
+        for (const [row, { outline, depth }] of rowLayouts) {
+          if (previousDepths.get(outline) === outlineDepths.get(outline) || candidates.has(row)) continue;
+          setRowWidth(row, depth, outlineDepths.get(outline));
+          layoutRows.add(row);
+        }
+      }
+    } finally {
+      observeDocument();
+    }
     summaryWatches.forEach((_, uid) => {
-      if (!activeClosedRowUids.has(uid)) removeClosedRowWatch(uid);
+      if (!closedRows.has(uid)) removeClosedRowWatch(uid);
     });
-    activeClosedRowUids.forEach((uid) => void ensureClosedRowWatch(uid));
-    clearStrayPartMarks();
-    syncObservedPanes();
-    scheduleLayout();
+    for (const uid of closedRows.keys()) void ensureClosedRowWatch(uid);
+    scheduleLayout(full);
   }
 
-  function scheduleRefresh() {
-    if (unloaded || drag || refreshTimeout !== null) return;
-    refreshTimeout = window.setTimeout(refreshRows, 80);
+  function scheduleRefresh(root) {
+    if (unloaded || drag) return;
+    if (!root) refreshAll = true;
+    else if (!refreshAll) dirtyRoots.add(root);
+    if (refreshTimeout === null) refreshTimeout = window.setTimeout(refreshRows, 80);
   }
 
   function clearRowMarks() {
     if (typeof document === "undefined") return;
-    rowPanes.clear();
-    syncObservedPanes();
+    rowLayouts.clear();
+    layoutRows.clear();
+    outlineDepths.clear();
+    dirtyRoots.clear();
+    syncObservedPanes(new Set());
     markedBlocks.forEach(unmarkRow);
     document.querySelectorAll(`.${CLASSES.row}, [data-rc-depth]`).forEach(unmarkRow);
     clearStrayPartMarks();
@@ -1461,9 +1560,8 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     removeAllClosedRowWatches();
   }
 
-  function syncObservedPanes() {
+  function syncObservedPanes(panes) {
     if (!paneObserver) return;
-    const panes = new Set(rowPanes.values());
     for (const pane of observedPaneWidths.keys()) {
       if (!panes.has(pane)) {
         paneObserver.unobserve(pane);
@@ -1478,7 +1576,8 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     }
   }
 
-  function scheduleLayout() {
+  function scheduleLayout(all = true) {
+    if (all) layoutAll = true;
     if (unloaded || layoutFrame !== null) return;
     layoutFrame = window.requestAnimationFrame
       ? window.requestAnimationFrame(updateLayout)
@@ -1489,7 +1588,12 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
     layoutFrame = null;
     const paneWidths = new Map();
     const changes = [];
-    for (const [row, pane] of rowPanes) {
+    const all = layoutAll;
+    const rows = all ? rowLayouts.keys() : layoutRows;
+    layoutAll = false;
+    for (const row of rows) {
+      const pane = rowLayouts.get(row)?.pane;
+      if (!pane) continue;
       if (!paneWidths.has(pane)) paneWidths.set(pane, pane.getBoundingClientRect().width);
       const paneWidth = paneWidths.get(pane);
       const rowWidth = row.getBoundingClientRect().width;
@@ -1508,8 +1612,10 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
         delete row.dataset.rcStacked;
       }
     }
-    if (changes.length) scheduleLayout();
-    syncTrailingBodyBlocks();
+    if (changes.length) scheduleLayout(all);
+    else layoutRows.clear();
+    if (all || checkTrailing || changes.length) syncTrailingBodyBlocks();
+    checkTrailing = false;
   }
 
   function startLayoutListeners() {
@@ -1524,54 +1630,92 @@ function createRoamAttributeColumnsExtension({ extensionAPI } = {}) {
         }
       });
     }
-    window.addEventListener("resize", scheduleLayout, { signal: layoutListeners.signal });
+    window.addEventListener("resize", () => scheduleLayout(), { signal: layoutListeners.signal });
     for (const event of ["pointerdown", "mousedown", "click", "dblclick"]) {
       document.addEventListener(event, handleDividerEvent, options);
     }
     document.addEventListener("input", handleEditorInput, options);
   }
 
-  function startObserver() {
-    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
-
-    // Either pane can be mounted or removed below the observer target.
-    const target = document.body;
-    if (!target) return;
-
-    mutationObserver = new MutationObserver((records) => {
-      if (drag && !drag.handle.isConnected) finishDrag(false);
-      const changed = records.some((record) => {
-        const element = record.target.nodeType === Node.ELEMENT_NODE
-          ? record.target : record.target.parentElement;
-        if (element?.closest(INJECTED_SELECTOR)) return false;
-        const inPane = element?.closest(PANE_SELECTOR);
-        // Page-width settings can resize an inner wrapper while its observed pane stays fixed.
-        if (record.attributeName === "style" || (record.attributeName === "class" && !inPane)) {
-          if (inPane || element?.querySelector(PANE_SELECTOR)) scheduleLayout();
-          return false;
-        }
-        if (!inPane) {
-          if (record.type !== "childList") return false;
-          return [...record.addedNodes, ...record.removedNodes].some((node) =>
-            node.matches?.(PANE_SELECTOR) || node.querySelector?.(PANE_SELECTOR)
-          );
-        }
-        if (record.type !== "childList") return true;
-        return [...record.addedNodes, ...record.removedNodes].some((node) => !node.matches?.(INJECTED_SELECTOR));
-      });
-      if (changed) {
-        if (drag) scheduleLayout();
-        else scheduleRefresh();
-      }
-    });
-
-    mutationObserver.observe(target, {
+  function observeDocument() {
+    if (!mutationObserver || !document.body) return;
+    mutationObserver.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
+      attributeOldValue: true,
       characterData: true,
       attributeFilter: ["class", "style", "data-block-uid", "data-page-links", "data-link-uid", "data-link-title", "data-tag"],
     });
+  }
+
+  function changesStructure(record, element, inContent) {
+    if (record.attributeName !== "class") return false;
+    const before = new Set((record.oldValue || "").split(/\s+/));
+    const changed = name => before.has(name) !== element.classList.contains(name);
+    if (changed("roam-main") || changed("roam-body-main")) return true;
+    if (changed("roam-article") && element.closest(".roam-main .roam-body-main")) return true;
+    return inContent && ["rm-sidebar-window", "rm-level-0", "rm-zoom-block-wrapper",
+      "roam-log-page", "roam-block-container"].some(changed);
+  }
+
+  function startObserver() {
+    if (typeof MutationObserver === "undefined" || typeof document === "undefined") return;
+
+    mutationObserver = new MutationObserver((records) => {
+      if (drag && !drag.handle.isConnected) finishDrag(false);
+      if (!settings.enabled || refreshAll) return;
+      for (const record of records) {
+        const element = record.target.nodeType === Node.ELEMENT_NODE
+          ? record.target : record.target.parentElement;
+        if (!element?.isConnected || element.closest(INJECTED_SELECTOR)) continue;
+        const inContent = element.closest(CONTENT_SELECTOR);
+        if (changesStructure(record, element, inContent)) {
+          scheduleRefresh();
+          break;
+        }
+        if (!inContent) {
+          // Topbar tabs and secondary split views are outside the native article.
+          // Still notice replacement of an article, sidebar or enclosing wrapper.
+          if (record.type === "childList") {
+            const nodes = [...record.addedNodes, ...record.removedNodes];
+            if (nodes.some(node => node.matches?.(".roam-article, #right-sidebar") ||
+              node.querySelector?.(".roam-article, #right-sidebar"))) scheduleRefresh();
+          } else if (record.type === "attributes" && element.querySelector(CONTENT_SELECTOR)) {
+            scheduleLayout();
+          }
+          continue;
+        }
+        if (record.type === "childList") {
+          if ([...record.addedNodes, ...record.removedNodes].every(node => node.matches?.(INJECTED_SELECTOR))) continue;
+          // An in-scope move also delivers an insertion for the destination branch.
+          if (Array.from(record.removedNodes).some(node =>
+            node.isConnected && node.nodeType === Node.ELEMENT_NODE && !node.closest(CONTENT_SELECTOR)
+          )) {
+            scheduleRefresh();
+            break;
+          }
+        }
+        // Hovering a caret changes its visibility, not the state of the block.
+        if (element.closest(".rm-block-main .controls, .rm-block-main .rm-block__controls")) continue;
+        const block = element.closest(".roam-block-container");
+        if (drag || (!block && record.attributeName === "class")) {
+          scheduleLayout();
+          continue;
+        }
+        if (record.attributeName === "style") {
+          if (block) {
+            layoutRows.add(block);
+            block.querySelectorAll(`.${CLASSES.row}`).forEach(row => layoutRows.add(row));
+          }
+          scheduleLayout(!block);
+          continue;
+        }
+        scheduleRefresh(block);
+        if (refreshAll) break;
+      }
+    });
+    observeDocument();
   }
 
   async function createSettingsPanel() {
